@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from pathlib import Path
 # and its skills directory, relative to the home directory.
 
 HOME = Path.home()
-PROMPT_DIR = HOME / "Documents/Rubin/Notes"
+PROMPT_DIR = HOME / "Source/Rubin/website/src/content"
 PROMPT_FILE = PROMPT_DIR / "user-prompt.md"
 SKILLS_DIR = HOME / "Documents/Rubin/Skills"
 
@@ -58,6 +59,8 @@ def shorten(path):
 
 # Prompts
 
+FRONTMATTER = re.compile(r"\A---\n.*?\n---\n", re.S)
+
 
 def prompt_extra(name):
     # Agent-specific prompt additions, e.g. user-prompt-for-codex.md.
@@ -68,17 +71,17 @@ def prompt_extra(name):
     return None
 
 
+def note_body(path):
+    # Read a note and drop its YAML front matter block.
+    return FRONTMATTER.sub("", path.read_text(), count=1).strip("\n")
+
+
 def prompt_content(name):
-    parts = [PROMPT_FILE.read_text().strip("\n")]
+    parts = ["# User prompt", note_body(PROMPT_FILE)]
     extra = prompt_extra(name)
     if extra:
-        lines = extra.read_text().strip("\n").splitlines()
-        for i, line in enumerate(lines):
-            if line.startswith("#"):
-                # Rewrite the header with the agent's capitalized name.
-                lines[i] = f"## Additional user prompt for {name.capitalize()}"
-                break
-        parts.append("\n".join(lines))
+        title = f"## Additional user prompt for {name.capitalize()}"
+        parts += [title, note_body(extra)]
     return "\n\n".join(parts) + "\n"
 
 
