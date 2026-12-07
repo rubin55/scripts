@@ -18,6 +18,10 @@ PROMPT_FILE = PROMPT_DIR / "user-prompt.md"
 SKILLS_DIR = HOME / "Documents/Rubin/Skills"
 
 AGENTS = {
+    "agy": {
+        "prompt": ".gemini/GEMINI.md",
+        "skills": ".agents/skills",
+    },
     "claude": {
         "prompt": ".claude/CLAUDE.md",
         "skills": ".claude/skills",
@@ -131,8 +135,7 @@ def skills_list(args):
 
 
 def skills_link(args):
-    for agent in AGENTS.values():
-        target = HOME / agent["skills"]
+    for target in dict.fromkeys(HOME / a["skills"] for a in AGENTS.values()):
         if not target.parent.is_dir():
             continue
         if target.is_dir() and not target.is_symlink():

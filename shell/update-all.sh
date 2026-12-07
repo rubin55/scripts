@@ -45,6 +45,10 @@ separator claude-util
 ~/Source/Rubin/scripts/python/claude-util.py trust-roots purge
 ~/Source/Rubin/scripts/python/claude-util.py trust-roots generate -e 'claude.ai Claude Docs'
 
+separator agy-util
+~/Source/Rubin/scripts/python/agy-util.py trust-roots purge
+~/Source/Rubin/scripts/python/agy-util.py trust-roots generate
+
 separator pacman
 /usr/bin/sudo pacman -Syu
 
