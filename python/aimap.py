@@ -704,7 +704,9 @@ def firefox_cookie(spec):
                 db = sqlite3.connect(copy)
                 try:
                     row = db.execute(
-                        "select value from moz_cookies where host = ? and name = ?",
+                        "select value from moz_cookies"
+                        " where host = ? and name = ?"
+                        " order by lastAccessed desc",
                         (host, name),
                     ).fetchone()
                 finally:
@@ -720,10 +722,13 @@ def cookie_balance(provider, timeout):
     """Read a balance with a session cookie from Firefox."""
     name = str(provider.get("name", "?"))
     spec = str(provider.get("balance_cookie") or "")
-    cookie = firefox_cookie(spec)
     url = str(provider.get("balance_api_url") or "")
     field = str(provider.get("balance_field") or "")
-    if not cookie or not url or not field:
+    if not url or not field:
+        return None
+    cookie = firefox_cookie(spec)
+    if not cookie:
+        warn(f"{name}: no {spec} cookie in Firefox")
         return None
     headers = {"Cookie": f"{spec.partition('/')[2]}={cookie}"}
     headers.update(provider.get("balance_headers") or {})
@@ -738,8 +743,13 @@ def cookie_balance(provider, timeout):
 def get_balance(provider, timeout, max_age):
     """Provider balance and currency, with None for an unknown balance."""
     name = str(provider.get("name", "?"))
+    explicit = bool(provider.get("balance_cookie") or provider.get("balance_path"))
     cached = cache_read(f"balance-{name}", max_age)
-    if isinstance(cached, dict) and "balance" in cached:
+    if (
+        isinstance(cached, dict)
+        and "balance" in cached
+        and (cached["balance"] is not None or not explicit)
+    ):
         return cached["balance"], cached.get("currency") or "USD"
     log.info(f"{name}: fetching balance")
     base_url = provider.get("base_url")
@@ -765,9 +775,9 @@ def get_balance(provider, timeout, max_age):
                 if found is not None:
                     break
     value, currency = found if found else (None, "USD")
-    # Remember a provider with no balance api too, so the paths are
-    # not tried again on every run.
-    cache_write(f"balance-{name}", {"balance": value, "currency": currency})
+    # Cache a missing balance only when probing default paths.
+    if found is not None or not explicit:
+        cache_write(f"balance-{name}", {"balance": value, "currency": currency})
     return value, currency
 
 
