@@ -40,11 +40,12 @@ and int and code are short forms. For artificial-analysis, coding
 means its engineering index. A model with no such score shows a dash.
 The evaluator finds a model by its scores name, else by its name. A
 scores table sets that name per evaluator, so the others use the
-name. Aliases only match provider names, or the upstream model a
-provider names in metadata.huggingface_id, as Neuralwatt does for
-aliases like nw-flash. Flex tiers are left out of that, as they
-serve the same model at a discount. The effort column shows the effort
-level of the score, or a dash if the evaluator names no level.
+name. Model names and aliases match provider IDs. They also match
+metadata.huggingface_id on non-flex tiers such as Neuralwatt's nw-flash.
+For providers such as OpenCode, aimap also matches canonical_id when
+its model name matches the display name. This keeps service tiers
+separate when they share a canonical ID. The effort column shows the
+effort level of the score, or a dash if the evaluator names no level.
 By default, score holds the evaluator's default score. An effort filter
 selects a score within its limits. "effort=none" selects entries marked
 none or non-reasoning.
@@ -519,14 +520,24 @@ def model_items(payload):
 def upstream_slugs(entry):
     """Slugs of the upstream model an entry names, unless flex tier."""
     meta = entry.get("metadata")
-    if not isinstance(meta, dict):
-        return set()
-    upstream = meta.get("huggingface_id")
-    pricing = meta.get("pricing")
-    tier = pricing.get("service_tier") if isinstance(pricing, dict) else None
-    if not isinstance(upstream, str) or tier == "flex":
-        return set()
-    return slugs(upstream)
+    if isinstance(meta, dict):
+        pricing = meta.get("pricing")
+        if isinstance(pricing, dict) and pricing.get("service_tier") == "flex":
+            return set()
+        upstream = meta.get("huggingface_id")
+        if isinstance(upstream, str):
+            return slugs(upstream)
+
+    # OpenCode uses the same canonical ID for several tiers.
+    canonical = entry.get("canonical_id")
+    name = entry.get("name")
+    if (
+        isinstance(canonical, str)
+        and isinstance(name, str)
+        and squash(name) == squash(canonical.rsplit("/", 1)[-1])
+    ):
+        return slugs(canonical)
+    return set()
 
 
 def index_models(payload):
@@ -546,9 +557,7 @@ def index_models(payload):
 def resolve(index, catalog, names, key=lambda p: p[:2]):
     """Cheapest price across the slugs a model is known by, and its id.
 
-    A slug the provider serves without a price falls back to the
-    curated one for that same slug, so a free endpoint listed next
-    to a paid one still counts.
+    Look up missing prices by the served ID first, then the matched slug.
     """
     state, best, model_id = "absent", None, None
     for name in names:
@@ -557,13 +566,16 @@ def resolve(index, catalog, names, key=lambda p: p[:2]):
             continue
         state = "unknown"
         for price, served in hits:
+            lookup = served.lower()
+            if lookup not in catalog:
+                lookup = name
             if price is None:
-                price = catalog_price(catalog, name, key)
+                price = catalog_price(catalog, lookup, key)
             if price is None:
                 continue
             # Complete cache prices before comparing endpoints.
             if price.cache is None:
-                listed = catalog_price(catalog, name, key)
+                listed = catalog_price(catalog, lookup, key)
                 if (
                     listed
                     and listed.cache is not None
