@@ -35,6 +35,7 @@ separator aimap
 separator agent-util
 ~/Source/Rubin/scripts/python/agent-util.py prompts sync
 ~/Source/Rubin/scripts/python/agent-util.py skills link
+~/Source/Rubin/scripts/python/agent-util.py history purge all
 
 separator codex-util
 ~/Source/Rubin/scripts/python/codex-util.py model-catalogs update
