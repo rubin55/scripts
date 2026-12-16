@@ -5,15 +5,17 @@ Reads the AA-Omniscience net score per programming language from the
 omniscience page of Artificial Analysis. Its api does not serve these
 scores, and the page holds only the models it shows by default.
 
-Per language, ailang prints the model with the best net score, with
-that score in brackets. On a tie, the more intelligent model wins,
-then the cheaper one. --pareto prints the model with the highest
-score per cost to run the evaluation. That model is on the Pareto
-frontier of score and cost. It uses only models with a known cost and
-a score above 0 and within --minimum percent of the best score for
-that language, 80 by default. It prints a dash when there is none.
-The gap column shows how many percent its score is below the best
-score for that language.
+Per language, ailang prints the model with the best net score, and
+that score. On a tie, the more intelligent model wins, then the
+cheaper one. --pareto prints the model with the highest score per
+cost to run the evaluation. That model is on the Pareto frontier of
+score and cost. It uses only models with a known cost and a score
+above 0 and within --minimum percent of the best score for that
+language, 80 by default. It prints a dash when there is none.
+
+The gap column shows how many percent the score is below the best
+score for that language of all models in the config, whatever --type
+is set to.
 
 The effort column shows the effort level that the score is for, or a
 dash if the page names no level. The page holds one level per model.
@@ -75,6 +77,8 @@ ORIGINS = {
     "zai": "chinese",
 }
 TYPES = ["open", *sorted(set(ORIGINS.values()))]
+# Columns that hold numbers, which are right aligned.
+NUMBERS = ("score", "gap")
 # Next.js streams the page data as strings passed to this call.
 CHUNK = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
 MODELS_KEY = '"initialModels":'
@@ -149,6 +153,15 @@ def entries(page, models, rater, kind):
     return found
 
 
+def rate(found, lang):
+    """Name, score, intelligence, cost and effort of models with a score."""
+    return [
+        (n, s[lang], -math.inf if i is None else i, c or math.inf, e)
+        for n, i, c, e, s in found
+        if lang in s
+    ]
+
+
 def best(rated):
     """Model with the best score, then intelligence, then lowest cost."""
     return max(rated, key=lambda r: (r[1], r[2], -r[3]), default=None)
@@ -217,32 +230,29 @@ def main(argv=None):
 
     page = page_models(0 if args.update else CACHE_TTL)
     found = entries(page, models, rater, args.type)
+    everyone = entries(page, models, rater, None)
     if not found:
         warn("no models with language scores")
         return 1
     languages = sorted({lang for *_, scores in found for lang in scores}, key=str.lower)
     rows = []
     for lang in languages:
-        rated = [
-            (n, s[lang], -math.inf if i is None else i, c or math.inf, e)
-            for n, i, c, e, s in found
-            if lang in s
-        ]
+        rated = rate(found, lang)
         top = best(rated)
         pick = best_value(rated, top, args.minimum) if args.pareto else top
-        row = [lang, "-", "-"]
+        # The gap is to the best of all models, whatever the type.
+        peak = best(rate(everyone, lang))[1]
+        row = [lang, "-", "-", "-", "-"]
         if pick:
-            row = [lang, f"{pick[0]} ({pick[1]:.1f})", pick[4] or "-"]
-        if args.pareto:
-            row.append(f"{pick[1] / top[1] - 1:.0%}" if pick else "-")
+            gap = f"{pick[1] / peak - 1:.0%}" if peak > 0 else "-"
+            row = [lang, pick[0], f"{pick[1]:.1f}", pick[4] or "-", gap]
         rows.append(row)
 
-    header = ["language", "model", "effort"] + (["gap"] if args.pareto else [])
+    header = ["language", "model", "score", "effort", "gap"]
     widths = [max(map(len, column)) for column in zip(header, *rows)]
     for line in [header, ["-" * w for w in widths], *rows]:
         cells = zip(line, widths, header)
-        # Numbers sit right, so their signs and digits line up.
-        text = [t.rjust(w) if h == "gap" else t.ljust(w) for t, w, h in cells]
+        text = [t.rjust(w) if h in NUMBERS else t.ljust(w) for t, w, h in cells]
         print("  ".join(text).rstrip())
     return 0
 
