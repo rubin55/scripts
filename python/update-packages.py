@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pyright: reportUnusedCallResult=false
 """update-packages: pull the package repositories that have updates.
 
 Finds the git repositories two levels below ~/Packaging/Build, such as
@@ -27,12 +28,16 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import cast
 
 ROOT = Path.home() / "Packaging" / "Build"
 AUR = "aur.archlinux.org"
 
+# nvchecker config of one entry.
+type Conf = dict[str, str | bool]
 
-def git(repo, *args):
+
+def git(repo: Path, *args: str) -> str | None:
     """Output of a git command in a repository, or None on an error."""
     r = subprocess.run(
         ["git", "-C", str(repo), *args], check=False, capture_output=True, text=True
@@ -40,16 +45,16 @@ def git(repo, *args):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def srcinfo(text):
+def srcinfo(text: str) -> dict[str, str]:
     """First value of each key in a .SRCINFO."""
-    info = {}
+    info: dict[str, str] = {}
     for line in text.splitlines():
         key, _, value = line.strip().partition(" = ")
         info.setdefault(key, value)
     return info
 
 
-def entry(repo):
+def entry(repo: Path) -> tuple[Conf, str] | None:
     """nvchecker entry and fetched version of a repository, or None."""
     url = git(repo, "remote", "get-url", "origin")
     if url is None:
@@ -69,7 +74,7 @@ def entry(repo):
     return {"source": "aur", "aur": info["pkgname"]}, version
 
 
-def config(entries):
+def config(entries: dict[str, Conf]) -> str:
     """nvchecker config in TOML for these entries."""
     # Codeberg resets SSH connections when there are too many at once.
     lines = [
@@ -84,7 +89,7 @@ def config(entries):
     return "\n".join(lines) + "\n"
 
 
-def check(entries):
+def check(entries: dict[str, Conf]) -> dict[str, str]:
     """Versions that nvchecker finds, by entry name."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -92,20 +97,21 @@ def check(entries):
         cmd = ["nvchecker", "-l", "warning", "-c", str(tmp / "nvchecker.toml")]
         if subprocess.run(cmd, check=False).returncode != 0:
             sys.exit("update-packages: nvchecker failed")
-        new = json.loads((tmp / "new.json").read_text())["data"]
+        text = (tmp / "new.json").read_text()
+        new = cast(dict[str, dict[str, str]], json.loads(text)["data"])
     return {n: r["version"] for n, r in new.items()}
 
 
-def newer(version, old, source):
+def newer(version: str, old: str, aur: bool) -> bool:
     """True when nvchecker found a newer version than the fetched one."""
-    if source != "aur":
+    if not aur:
         return version != old
     cmd = ["vercmp", version, old]
     r = subprocess.run(cmd, check=False, capture_output=True, text=True)
     return int(r.stdout) > 0
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="Pull the package repositories that have updates."
     )
@@ -118,9 +124,10 @@ def parse_args():
     return ap.parse_args()
 
 
-def main():
-    args = parse_args()
-    entries, versions = {}, {}
+def main() -> int:
+    dry_run = cast(bool, parse_args().dry_run)
+    entries: dict[str, Conf] = {}
+    versions: dict[str, str] = {}
     for repo in sorted(p.parent for p in ROOT.glob("*/*/.git")):
         name = str(repo.relative_to(ROOT))
         found = entry(repo)
@@ -129,11 +136,11 @@ def main():
             continue
         entries[name], versions[name] = found
 
-    failed = []
+    failed: list[str] = []
     for name, version in sorted(check(entries).items()):
         repo = ROOT / name
         old = versions[name]
-        if newer(version, old, entries[name]["source"]):
+        if newer(version, old, entries[name]["source"] == "aur"):
             print(f"{name}: {old} -> {version}", file=sys.stderr)
         # A failed pull can fetch but not merge, so also check HEAD.
         elif git(repo, "merge-base", "--is-ancestor", "@{u}", "HEAD") is None:
@@ -141,7 +148,7 @@ def main():
         else:
             continue
         cmd = ["git", "-C", str(repo), "pull", "--quiet"]
-        if args.dry_run or subprocess.run(cmd, check=False).returncode == 0:
+        if dry_run or subprocess.run(cmd, check=False).returncode == 0:
             print(repo)
         else:
             failed.append(name)
