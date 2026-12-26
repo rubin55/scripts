@@ -11,12 +11,11 @@ some minutes, so an older version is not an update. For a repository
 on another remote, such as Codeberg, nvchecker gets the commit of the
 remote HEAD. It is an update when it is not the last fetched commit.
 
-nvchecker shows each error, and update-packages shows each update.
-Then update-packages runs git pull in each repository with an update,
-and prints its path. It also does this when HEAD does not contain the
-last fetched commit, which occurs when a git pull fetched but did not
-merge. With --dry-run, it only prints the paths. build-packages.sh
-accepts a file with these paths.
+The script pulls each update and retries any fetch that did not merge.
+It shows progress and the result of each pull on stderr. Update skipped
+packages by hand. Redirect stdout to save the paths of updated packages
+for build-packages.sh. With --dry-run, the list contains all proposed
+updates and the script does not pull.
 
 Usage:
   update-packages.py [-n] > updated.list
@@ -27,8 +26,9 @@ import json
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 
 ROOT = Path.home() / "Packaging" / "Build"
 AUR = "aur.archlinux.org"
@@ -54,17 +54,17 @@ def srcinfo(text: str) -> dict[str, str]:
     return info
 
 
-def entry(repo: Path) -> tuple[Conf, str] | None:
-    """nvchecker entry and fetched version of a repository, or None."""
+def entry(repo: Path, ref: str = "@{u}") -> tuple[Conf, str] | None:
+    """nvchecker entry and version at the given Git reference, or None."""
     url = git(repo, "remote", "get-url", "origin")
     if url is None:
         return None
     if AUR not in url:
-        rev = git(repo, "rev-parse", "@{u}")
+        rev = git(repo, "rev-parse", ref)
         if rev is None:
             return None
         return {"source": "git", "git": url, "use_commit": True}, rev
-    text = git(repo, "show", "@{u}:.SRCINFO")
+    text = git(repo, "show", f"{ref}:.SRCINFO")
     if text is None:
         return None
     info = srcinfo(text)
@@ -77,29 +77,46 @@ def entry(repo: Path) -> tuple[Conf, str] | None:
 def config(entries: dict[str, Conf]) -> str:
     """nvchecker config in TOML for these entries."""
     # Codeberg resets SSH connections when there are too many at once.
-    lines = [
-        "[__config__]",
-        "max_concurrency = 4",
-        'oldver = "old.json"',
-        'newver = "new.json"',
-    ]
+    lines = ["[__config__]", "max_concurrency = 4"]
     for name, conf in entries.items():
         lines.append(f"\n[{json.dumps(name)}]")
         lines += [f"{k} = {json.dumps(v)}" for k, v in conf.items()]
     return "\n".join(lines) + "\n"
 
 
-def check(entries: dict[str, Conf]) -> dict[str, str]:
-    """Versions that nvchecker finds, by entry name."""
+def check(entries: dict[str, Conf], total: int) -> Iterator[tuple[str, str]]:
+    """Yield each version and count the package after processing it."""
+    if not entries:
+        return
+    count = total - len(entries)
+    interactive = sys.stderr.isatty()
+
+    def progress() -> None:
+        if interactive and count < total:
+            print(
+                f"{count} of {total} packages considered",
+                end="\r",
+                file=sys.stderr,
+                flush=True,
+            )
+
     with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        (tmp / "nvchecker.toml").write_text(config(entries))
-        cmd = ["nvchecker", "-l", "warning", "-c", str(tmp / "nvchecker.toml")]
-        if subprocess.run(cmd, check=False).returncode != 0:
+        path = Path(tmp) / "nvchecker.toml"
+        path.write_text(config(entries))
+        # Keep warnings on stderr and read each result from stdout.
+        cmd = ["nvchecker", "--logger", "both", "-l", "warning", "-c", str(path)]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
+            progress()
+            for line in cast(TextIO, proc.stdout):
+                event = cast(dict[str, str], json.loads(line))
+                if event["event"] in ("updated", "up-to-date"):
+                    yield event["name"], event["version"]
+                elif event["event"] != "no-result":
+                    continue
+                count += 1
+                progress()
+        if proc.returncode != 0:
             sys.exit("update-packages: nvchecker failed")
-        text = (tmp / "new.json").read_text()
-        new = cast(dict[str, dict[str, str]], json.loads(text)["data"])
-    return {n: r["version"] for n, r in new.items()}
 
 
 def newer(version: str, old: str, aur: bool) -> bool:
@@ -128,33 +145,41 @@ def main() -> int:
     dry_run = cast(bool, parse_args().dry_run)
     entries: dict[str, Conf] = {}
     versions: dict[str, str] = {}
-    for repo in sorted(p.parent for p in ROOT.glob("*/*/.git")):
-        name = str(repo.relative_to(ROOT))
-        found = entry(repo)
+    names = sorted(str(p.parent.relative_to(ROOT)) for p in ROOT.glob("*/*/.git"))
+    for name in names:
+        found = entry(ROOT / name)
         if found is None:
             print(f"{name}: no upstream version", file=sys.stderr)
             continue
         entries[name], versions[name] = found
 
-    failed: list[str] = []
-    for name, version in sorted(check(entries).items()):
+    total = len(names)
+    failed = False
+    for name, version in check(entries, total):
         repo = ROOT / name
         old = versions[name]
-        if newer(version, old, entries[name]["source"] == "aur"):
-            print(f"{name}: {old} -> {version}", file=sys.stderr)
-        # A failed pull can fetch but not merge, so also check HEAD.
-        elif git(repo, "merge-base", "--is-ancestor", "@{u}", "HEAD") is None:
-            print(f"{name}: fetched, not merged", file=sys.stderr)
-        else:
-            continue
-        cmd = ["git", "-C", str(repo), "pull", "--quiet"]
-        if dry_run or subprocess.run(cmd, check=False).returncode == 0:
-            print(repo)
-        else:
-            failed.append(name)
+        if not newer(version, old, entries[name]["source"] == "aur"):
+            # A failed pull can fetch an update without merging it.
+            if git(repo, "merge-base", "--is-ancestor", "@{u}", "HEAD") is not None:
+                continue
+            version = old
+            head = entry(repo, "HEAD")
+            old = head[1] if head else "unknown"
 
-    for name in failed:
-        print(f"{name}: git pull failed", file=sys.stderr)
+        if dry_run:
+            status = "dry run"
+        elif git(repo, "pull", "--quiet") is None:
+            status = "skipped"
+            failed = True
+        else:
+            status = "updated"
+        if sys.stderr.isatty():
+            print("\033[K", end="", file=sys.stderr)
+        print(f"{name}: {old} -> {version} ({status})", file=sys.stderr)
+        if status != "skipped" and not sys.stdout.isatty():
+            print(repo)
+
+    print(f"{total} of {total} packages considered", file=sys.stderr)
     return 1 if failed else 0
 
 
